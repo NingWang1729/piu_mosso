@@ -51,10 +51,10 @@ piu_mosso.tl.umap(adata, use_gpu=True)  # automatic selection
 piu_mosso.tl.umap(adata, use_gpu=True, spectral_solver="lobpcg")
 ```
 
-- `"auto"` tries Lanczos for two-dimensional layouts on connected components of 8,192 through
-  100,000 cells. It checks the eigenvectors and their residuals against the gaps around the plotting
+- `"auto"` tries Lanczos for two-dimensional layouts on connected components of at least
+  8,192 cells. It checks the eigenvectors and their residuals against the gaps around the plotting
   directions. If the check fails or CuPy runs out of memory, it warns and retries with the previous
-  solver. Outside that range or on retry it uses GPU LOBPCG from 10,000 cells and the CPU below.
+  solver. For other dimensions or on retry it uses GPU LOBPCG from 10,000 cells and the CPU below.
 - `"lobpcg"` selects the established GPU solver. It uses a smaller basis than Lanczos and can be
   useful when GPU memory is tight.
 - `"lanczos"` requests GPU Lanczos and raises if the checks fail. Its 64-vector basis alone takes

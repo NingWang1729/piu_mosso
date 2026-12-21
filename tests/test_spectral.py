@@ -305,7 +305,8 @@ def test_lanczos_out_of_memory_retries_only_in_auto(monkeypatch):
         spectral_layout(X, graph, 2, check_random_state(0), use_gpu=True, spectral_solver="lanczos")
 
 
-def test_auto_selects_per_component(monkeypatch):
+@pytest.mark.parametrize("large", [8192, 100_001])
+def test_auto_selects_per_component(monkeypatch, large):
     # Exercise dispatch without a device. One component is too small for auto,
     # while the other reaches Lanczos and must not be passed to LOBPCG.
     monkeypatch.setattr(piu_mosso.spectral, "check_cupy", lambda: None)
@@ -316,7 +317,8 @@ def test_auto_selects_per_component(monkeypatch):
         return np.ones((L.shape[0], 2))
 
     monkeypatch.setattr(piu_mosso.gpu_spectral, "lanczos_layout", solve)
-    small, large = 100, 8192
+    monkeypatch.setattr(piu_mosso.gpu_spectral, "lobpcg_eigenpairs", lambda *a, **kw: pytest.fail("unexpected LOBPCG"))
+    small = 100
     graphs = [scipy.sparse.diags([np.ones(n - 1)] * 2, [-1, 1]) for n in (small, large)]
     graph = scipy.sparse.block_diag(graphs)
     X = np.arange(small + large).reshape(-1, 1)

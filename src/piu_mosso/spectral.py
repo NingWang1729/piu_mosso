@@ -74,9 +74,8 @@ from piu_mosso._cupy import check_cupy
 ARPACK_MAX_ENTRIES = 2**31 - 1
 # umap-learn's own switch from eigsh to lobpcg
 UMAP_LOBPCG_MIN_VERTICES = 2_000_000
-# Limit automatic Lanczos to the 2D component sizes covered by the quality and timing sweeps.
+# Leave small components on CPU to avoid GPU setup costs.
 AUTO_LANCZOS_MIN_CELLS = 8192
-AUTO_LANCZOS_MAX_CELLS = 100_000
 # Below this size LOBPCG setup costs more than the CPU solve in automatic mode.
 GPU_SPECTRAL_MIN_CELLS = 10_000
 # LOBPCG's default tolerance on the GPU: at the CPU's 1e-4 it leaves the second eigenvector less converged than
@@ -267,7 +266,7 @@ def spectral_layout(
         Enable GPU eigensolvers. Requires CuPy and a CUDA GPU.
 
     spectral_solver: {"auto", "lanczos", "lobpcg"}
-        In auto mode try Lanczos for 2D components of 8,192 through 100,000 cells.
+        In auto mode try Lanczos for 2D components of at least 8,192 cells.
         Otherwise or on rejection, use GPU LOBPCG from 10,000 cells and CPU below.
         Explicit GPU solvers apply from 64 cells, leaving tiny components on CPU.
 
@@ -392,7 +391,7 @@ def _spectral_layout(
     # Choose per component. Lanczos uses a 64-vector basis (512 bytes per
     # cell in float64). Keep smaller components on CPU for either explicit solver.
     if spectral_solver == "auto":
-        lanczos = use_gpu and dim == 2 and AUTO_LANCZOS_MIN_CELLS <= n_samples <= AUTO_LANCZOS_MAX_CELLS
+        lanczos = use_gpu and dim == 2 and n_samples >= AUTO_LANCZOS_MIN_CELLS
         use_lobpcg = use_gpu and n_samples >= GPU_SPECTRAL_MIN_CELLS
     else:
         lanczos = spectral_solver == "lanczos" and n_samples >= gpu_spectral.LANCZOS_BASIS

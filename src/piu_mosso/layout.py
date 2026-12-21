@@ -131,8 +131,8 @@ def umap_embedding(
         negative negative_sample_rate ValueError, all before any work; too little GPU memory raises RuntimeError
         after pruning, before the start.
     spectral_solver
-        With GPU spectral initialization, "auto" tries Lanczos on 2D components of 8,192 through
-        100,000 cells. Otherwise or on failure it uses LOBPCG from 10,000 cells and CPU below.
+        With GPU spectral initialization, "auto" tries Lanczos on 2D components of at least
+        8,192 cells. Otherwise or on failure it uses LOBPCG from 10,000 cells and CPU below.
         "lanczos" or "lobpcg" selects that GPU solver from 64 cells. Smaller components stay on CPU.
 
     Returns
