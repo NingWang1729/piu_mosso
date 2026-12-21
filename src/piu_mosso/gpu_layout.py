@@ -59,13 +59,17 @@ __device__ __forceinline__ void add(long long* sums, long long index, float step
 
 // One launch: every due edge of [first, end) as umap-learn's _optimize_layout_euclidean_single_epoch, reading
 // positions, writing steps to sums
-extern "C" __global__ void layout_edges(
+// A fixed width lets the compiler unroll the coordinate loops for 2D plots.
+// The zero specialization handles every other width with the same algorithm.
+template<int FixedDim>
+__global__ void layout_edges(
     const float* positions, long long* sums, const int* head, const int* tail, const double* epochs_per_sample,
-    double* next_sample, double* next_negative, long long first, long long end, int n_cells, int dim, float a,
+    double* next_sample, double* next_negative, long long first, long long end, int n_cells, int width, float a,
     float b, float gamma, const int* current_epoch, const double* rates, double negative_sample_rate,
     unsigned long long seed, double scale)
 {
     long long i = first + (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    const int dim = FixedDim ? FixedDim : width;
     int epoch = *current_epoch;
     if (i >= end || next_sample[i] > (double)epoch) return;
     float alpha = (float)rates[epoch];
@@ -213,7 +217,7 @@ def optimize_layout_gpu(
     # CuPy is imported here, not at module level: piu_mosso imports without it
     import cupy
 
-    layout_edges, apply_sums, advance_epoch = _kernels()
+    layout_edges, apply_sums, advance_epoch = _kernels(dim)
 
     # Edges in a seeded random order (on the host, so the device holds no permutation), then on the device
     seeds = [int(seed) % 2**32 for seed in rng_state]
@@ -266,11 +270,12 @@ def optimize_layout_gpu(
     return cupy.asnumpy(positions)
 
 
-def _kernels():
-    """Compile the three kernels before recording the epoch."""
+def _kernels(dim=2):
+    """Compile both edge kernels together before recording the epoch."""
     import cupy
 
     global _module
     if _module is None:
-        _module = cupy.RawModule(code=_SOURCE)
-    return tuple(_module.get_function(name) for name in ("layout_edges", "apply_sums", "advance_epoch"))
+        _module = cupy.RawModule(code=_SOURCE, name_expressions=("layout_edges<2>", "layout_edges<0>"))
+    edges = "layout_edges<2>" if dim == 2 else "layout_edges<0>"
+    return tuple(_module.get_function(name) for name in (edges, "apply_sums", "advance_epoch"))

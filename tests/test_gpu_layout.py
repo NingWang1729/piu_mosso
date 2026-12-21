@@ -193,3 +193,16 @@ def test_epoch_counter_overflow_raises_before_allocation():
     head, tail, weights, start = disjoint_edges(10)
     with pytest.raises(ValueError, match="n_epochs"):
         optimize_layout_gpu(start, head, tail, 2**31, weights, A, B, SEEDS)
+
+
+@needs_gpu
+def test_switching_layout_dimensions():
+    """A constant third coordinate stays fixed when switching away from the 2D kernel and back."""
+    head, tail, weights, start = disjoint_edges(37)
+    args = (head, tail, 31, make_epochs_per_sample(weights, 31), A, B, SEEDS)
+    expected = optimize_layout_gpu(start, *args)
+    padded = np.pad(start, ((0, 0), (0, 1)), constant_values=3)
+    result = optimize_layout_gpu(padded, *args)
+    np.testing.assert_array_equal(result[:, 2], padded[:, 2])
+    np.testing.assert_array_equal(result[:, :2], expected)
+    np.testing.assert_array_equal(optimize_layout_gpu(start, *args), expected)

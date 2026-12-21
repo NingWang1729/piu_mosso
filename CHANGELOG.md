@@ -7,6 +7,9 @@ and versions follow [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- Exact GPU neighbor searches that fit in one batch skip the pinned host buffer.
+  GPU UMAP now uses a specialized kernel for two-dimensional layouts.
+
 - GPU UMAP replays each epoch with a CUDA Graph. For 1,024 through 8,192 cells it updates positions
   eight times per epoch instead of sixteen, so seeded layouts in this range can differ from earlier releases.
 
