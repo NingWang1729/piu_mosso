@@ -5,6 +5,11 @@ and versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- GPU UMAP accepts `spectral_solver="auto"`, `"lanczos"` or `"lobpcg"`. Automatic selection can change
+  seeded layouts by using checked Lanczos starts for 2D components of 8,192 through 100,000 cells.
+
 ### Changed
 
 - Exact GPU neighbor searches that fit in one batch skip the pinned host buffer.

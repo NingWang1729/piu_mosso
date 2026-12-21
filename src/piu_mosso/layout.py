@@ -30,7 +30,7 @@ from umap.umap_ import INT32_MAX, INT32_MIN, find_ab_params, make_epochs_per_sam
 
 from piu_mosso import gpu_layout
 from piu_mosso._cupy import check_cupy
-from piu_mosso.spectral import spectral_layout
+from piu_mosso.spectral import spectral_layout, validate_spectral_solver
 
 # umap-learn's epochs: 500 for graphs of up to 10,000 cells, 200 above
 SMALL_GRAPH_MAX_CELLS = 10_000
@@ -68,6 +68,7 @@ def umap_embedding(
     parallel=True,
     random_state=0,
     use_gpu=False,
+    spectral_solver="auto",
 ):
     """
     The UMAP layout of a fuzzy neighbour graph (e.g. umap_connectivities), with scanpy's and umap-learn's defaults.
@@ -117,7 +118,7 @@ def umap_embedding(
     random_state
         Seed (or numpy RandomState) for the start, its noise and the layout's sampling.
     use_gpu
-        Run the spectral start (connected components of 10,000 cells or more) and the layout on the first visible
+        Run eligible spectral components and the layout on the first visible
         CUDA GPU with CuPy (install the cuda12 or cuda13 extra). The start draws the same random numbers as on the
         CPU, and the GPU layout (piu_mosso.gpu_layout) follows umap-learn's per-edge updates and schedule, but its
         results never equal the CPU path's: updates are synchronous within each chunk of edges (8 chunks per epoch for
@@ -129,6 +130,10 @@ def umap_embedding(
         CuPy raises ImportError and no usable GPU RuntimeError, 2^31 cells or more, more than 8 n_components or a
         negative negative_sample_rate ValueError, all before any work; too little GPU memory raises RuntimeError
         after pruning, before the start.
+    spectral_solver
+        With GPU spectral initialization, "auto" tries Lanczos on 2D components of 8,192 through
+        100,000 cells. Otherwise or on failure it uses LOBPCG from 10,000 cells and CPU below.
+        "lanczos" or "lobpcg" selects that GPU solver from 64 cells. Smaller components stay on CPU.
 
     Returns
     -------
@@ -136,6 +141,9 @@ def umap_embedding(
     """
     _check_shapes(X, connectivities)
     init = _canonicalize_init(init, connectivities.shape[0], n_components)
+    validate_spectral_solver(spectral_solver, use_gpu)
+    if spectral_solver != "auto" and (not isinstance(init, str) or init != "spectral"):
+        raise ValueError("An explicit spectral_solver requires spectral initialization")
     _check_n_epochs(n_epochs)
     if use_gpu:
         _check_gpu(connectivities.shape[0], n_components, negative_sample_rate, parallel)
@@ -146,7 +154,7 @@ def umap_embedding(
     graph, n_epochs = _pruned_graph(connectivities, n_epochs)
     if use_gpu:
         gpu_layout.check_memory(graph.shape[0], graph.nnz, n_components)
-    start = _start(X, graph, init, n_components, random_state, use_gpu)
+    start = _start(X, graph, init, n_components, random_state, use_gpu, spectral_solver)
     epochs_per_sample = make_epochs_per_sample(graph.data, n_epochs)
     layout_seeds = random_state.randint(INT32_MIN, INT32_MAX, 3).astype(np.int64)
 
@@ -260,7 +268,7 @@ def _pruned_graph(connectivities, n_epochs):
     return graph, n_epochs
 
 
-def _start(X, graph, init, n_components, random_state, use_gpu=False):
+def _start(X, graph, init, n_components, random_state, use_gpu=False, spectral_solver="auto"):
     """
     The start coordinates, before rescaling: spectral (on the GPU with use_gpu) or PCA (scaled to [-10, 10] plus
     noise), or the array.
@@ -268,7 +276,9 @@ def _start(X, graph, init, n_components, random_state, use_gpu=False):
     if isinstance(init, np.ndarray):
         return _jitter_duplicates(init, random_state)
     if init == "spectral":
-        start = spectral_layout(X, graph, n_components, random_state, use_gpu=use_gpu)
+        start = spectral_layout(
+            X, graph, n_components, random_state, use_gpu=use_gpu, spectral_solver=spectral_solver
+        )
     else:
         pca = TruncatedSVD if scipy.sparse.issparse(X) else PCA
         start = pca(n_components=n_components, random_state=random_state).fit_transform(X).astype(np.float32)

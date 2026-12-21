@@ -162,8 +162,10 @@ def test_umap_passes_use_gpu_and_records_it(monkeypatch):
     )
     adata = clustered_adata()
     piu_mosso.pp.neighbors(adata, use_rep="X_pca")
-    piu_mosso.tl.umap(adata, use_gpu=True)
+    piu_mosso.tl.umap(adata, use_gpu=True, spectral_solver="lobpcg")
     assert calls[-1]["use_gpu"] is True
+    assert calls[-1]["spectral_solver"] == "lobpcg"
+    assert adata.uns["umap"]["params"]["spectral_solver"] == "lobpcg"
     assert adata.uns["umap"]["params"]["use_gpu"] is True
     piu_mosso.tl.umap(adata)
     assert calls[-1]["use_gpu"] is False

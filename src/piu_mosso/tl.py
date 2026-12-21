@@ -45,6 +45,7 @@ def umap(
     random_state=0,
     parallel=True,
     use_gpu=False,
+    spectral_solver="auto",
 ):
     """
     The UMAP of the neighbour graph in .uns['neighbors'] (from piu_mosso.pp.neighbors or sc.pp.neighbors), written
@@ -77,6 +78,9 @@ def umap(
         Run the spectral start and the layout on a CUDA GPU (see piu_mosso.umap_embedding; needs the cuda12 or
         cuda13 extra). Repeatable for a random_state from the same start (see piu_mosso.umap_embedding), but not
         equal to the CPU result.
+    spectral_solver
+        "auto" (default), "lanczos" or "lobpcg" for GPU spectral starts. See umap_embedding for
+        component sizes and fallback behavior.
 
     Writes
     ------
@@ -84,7 +88,7 @@ def umap(
         The layout, float32 (n_cells, n_components).
     .uns['umap']
         {'params': {'a', 'b'}} (plus 'random_state' if it is not 0), as scanpy writes it, plus 'use_gpu': True for
-        a GPU layout.
+        a GPU layout and the requested spectral_solver for GPU spectral starts.
     """
     init_pos = _canonicalize_init_pos(init_pos)
     neighbors = _get_neighbors(adata)
@@ -106,6 +110,7 @@ def umap(
         parallel=parallel,
         random_state=random_state,
         use_gpu=use_gpu,
+        spectral_solver=spectral_solver,
     )
     a, b = find_ab_params(spread, min_dist)
     adata.uns["umap"] = {"params": {"a": a, "b": b}}
@@ -114,6 +119,8 @@ def umap(
     # Recorded only for GPU layouts, so CPU results keep scanpy's keys
     if use_gpu:
         adata.uns["umap"]["params"]["use_gpu"] = True
+        if isinstance(init_pos, str) and init_pos == "spectral":
+            adata.uns["umap"]["params"]["spectral_solver"] = spectral_solver
 
 
 def _canonicalize_init_pos(init_pos):

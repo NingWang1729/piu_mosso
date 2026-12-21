@@ -1,16 +1,15 @@
 """
-The spectral start of the UMAP layout: umap-learn's spectral layout with two changes.
+The spectral start of the UMAP layout: umap-learn's spectral layout with CPU and GPU solvers.
 
 1. The eigensolver is lobpcg wherever ARPACK (scipy's eigsh) would overflow its 32-bit indices, not only from
    2,000,000 vertices on (see choose_eigensolver).
 2. A failed eigensolver raises RuntimeError, naming init="pca" as the fix, instead of warning and falling back to a
    random start.
 
-Everything else is umap-learn's, so for the same graph and random state the result equals umap-learn's wherever
-umap-learn uses the same eigensolver and does not fail.
+3. GPU spectral starts can use Lanczos or LOBPCG on the normalized Laplacian.
 
 multi_component_layout, spectral_layout and _spectral_layout are copied from umap-learn 0.5.12 (umap/spectral.py),
-changed only where marked "piu_mosso:". umap-learn is distributed under the BSD 3-Clause License:
+adapted for solver selection and failure handling. umap-learn is distributed under the BSD 3-Clause License:
 
 Copyright (c) 2017, Leland McInnes
 All rights reserved.
@@ -75,8 +74,10 @@ from piu_mosso._cupy import check_cupy
 ARPACK_MAX_ENTRIES = 2**31 - 1
 # umap-learn's own switch from eigsh to lobpcg
 UMAP_LOBPCG_MIN_VERTICES = 2_000_000
-# With use_gpu, connected components of at least this many cells are solved on the GPU; smaller ones keep the CPU
-# eigensolver, where one GPU solve per tiny component would cost more (transfers, setup) than it saves
+# Limit automatic Lanczos to the 2D component sizes covered by the quality and timing sweeps.
+AUTO_LANCZOS_MIN_CELLS = 8192
+AUTO_LANCZOS_MAX_CELLS = 100_000
+# Below this size LOBPCG setup costs more than the CPU solve in automatic mode.
 GPU_SPECTRAL_MIN_CELLS = 10_000
 # LOBPCG's default tolerance on the GPU: at the CPU's 1e-4 it leaves the second eigenvector less converged than
 # ARPACK's eigsh (which the CPU uses below 1.66M cells), and the layout's clusters come out less coherent; 1e-5 gives
@@ -112,6 +113,7 @@ def multi_component_layout(
     tol=0.0,
     maxiter=0,
     use_gpu=False,
+    spectral_solver="auto",
 ):
     """Specialised layout algorithm for dealing with graphs with many connected components.
     This will first find relative positions for the components by spectrally embedding
@@ -159,7 +161,7 @@ def multi_component_layout(
         attempts to compute the embedding.
 
     use_gpu: bool (piu_mosso)
-        Solve components of GPU_SPECTRAL_MIN_CELLS cells or more on the GPU (see spectral_layout).
+        Enable GPU solvers as described in spectral_layout.
 
     Returns
     -------
@@ -212,6 +214,7 @@ def multi_component_layout(
                 tol=tol,
                 maxiter=maxiter,
                 use_gpu=use_gpu,
+                spectral_solver=spectral_solver,
             )
             expansion = data_range / np.max(np.abs(component_embedding))
             component_embedding *= expansion
@@ -232,6 +235,7 @@ def spectral_layout(
     tol=0.0,
     maxiter=0,
     use_gpu=False,
+    spectral_solver="auto",
 ):
     """
     Given a graph compute the spectral embedding of the graph. This is
@@ -260,12 +264,12 @@ def spectral_layout(
         attempts to compute the embedding.
 
     use_gpu: bool (piu_mosso, default False)
-        Solve each connected component of GPU_SPECTRAL_MIN_CELLS cells or more with CuPy's LOBPCG on the GPU, from
-        the same start vectors; smaller components use the CPU eigensolver. The GPU always uses LOBPCG, where the CPU
-        uses eigsh below ARPACK's limit, with a default tolerance of 1e-5 (GPU_SPECTRAL_TOL; the CPU's is 1e-4), so
-        the coordinates differ slightly from the CPU's (the same eigenvectors up to sign, within the solvers'
-        tolerances). Needs CuPy (the cuda12 or cuda13 extra) and a CUDA GPU; raises
-        ImportError or RuntimeError otherwise, before any work.
+        Enable GPU eigensolvers. Requires CuPy and a CUDA GPU.
+
+    spectral_solver: {"auto", "lanczos", "lobpcg"}
+        In auto mode try Lanczos for 2D components of 8,192 through 100,000 cells.
+        Otherwise or on rejection, use GPU LOBPCG from 10,000 cells and CPU below.
+        Explicit GPU solvers apply from 64 cells, leaving tiny components on CPU.
 
     Returns
     -------
@@ -274,6 +278,7 @@ def spectral_layout(
 
     piu_mosso: Raises RuntimeError if the eigensolver fails (umap-learn warns and starts at random instead).
     """
+    validate_spectral_solver(spectral_solver, use_gpu)
     if use_gpu:
         check_cupy()
     return _spectral_layout(
@@ -287,6 +292,7 @@ def spectral_layout(
         tol=tol,
         maxiter=maxiter,
         use_gpu=use_gpu,
+        spectral_solver=spectral_solver,
     )
 
 
@@ -302,6 +308,7 @@ def _spectral_layout(
     tol=0.0,
     maxiter=0,
     use_gpu=False,
+    spectral_solver="auto",
 ):
     """General implementation of the spectral embedding of the graph, derived as
     a subset of the eigenvectors of the normalized Laplacian of the graph. The numerical
@@ -355,7 +362,7 @@ def _spectral_layout(
         attempts to compute the embedding.
 
     use_gpu: bool (piu_mosso)
-        Solve with CuPy's LOBPCG on the GPU if the graph has GPU_SPECTRAL_MIN_CELLS cells or more.
+        Enable GPU solvers as described in spectral_layout.
 
     Returns
     -------
@@ -378,12 +385,19 @@ def _spectral_layout(
             metric=metric,
             metric_kwds=metric_kwds,
             use_gpu=use_gpu,
+            spectral_solver=spectral_solver,
         )
 
     sqrt_deg = np.sqrt(np.asarray(graph.sum(axis=0)).squeeze())
-    # piu_mosso: on the GPU, gpu_spectral builds the Laplacian there; the host one is needed only for "tsvd" starts
-    on_gpu = use_gpu and n_samples >= GPU_SPECTRAL_MIN_CELLS
-    if not on_gpu or init == "tsvd":
+    # Choose per component. Lanczos uses a 64-vector basis (512 bytes per
+    # cell in float64). Keep smaller components on CPU for either explicit solver.
+    if spectral_solver == "auto":
+        lanczos = use_gpu and dim == 2 and AUTO_LANCZOS_MIN_CELLS <= n_samples <= AUTO_LANCZOS_MAX_CELLS
+        use_lobpcg = use_gpu and n_samples >= GPU_SPECTRAL_MIN_CELLS
+    else:
+        lanczos = spectral_solver == "lanczos" and n_samples >= gpu_spectral.LANCZOS_BASIS
+        use_lobpcg = spectral_solver == "lobpcg" and n_samples >= gpu_spectral.LANCZOS_BASIS
+    if lanczos or not use_lobpcg or init == "tsvd":
         # standard Laplacian
         # D = scipy.sparse.spdiags(diag_data, 0, graph.shape[0], graph.shape[0])
         # L = D - graph
@@ -426,7 +440,17 @@ def _spectral_layout(
         # with the exact value.
         X[:, 0] = sqrt_deg / np.linalg.norm(sqrt_deg)
 
-        if on_gpu:
+        # Draw X first so success and fallback consume the same random numbers.
+        if lanczos:
+            result = gpu_spectral.lanczos_layout(L, sqrt_deg, dim, tol, maxiter, auto=spectral_solver == "auto")
+            if result is not None:
+                return result
+            if spectral_solver == "lanczos":
+                raise RuntimeError("Lanczos failed the spectral checks. Try spectral_solver='lobpcg'.")
+            fallback = "GPU LOBPCG" if use_lobpcg else "the CPU solver"
+            warnings.warn(f"Lanczos could not verify a spectral start for {n_samples} cells. Retrying with {fallback}.")
+
+        if use_lobpcg:
             # piu_mosso: CuPy's LOBPCG does not warn when it stops short of tol; raise as the CPU path's warning does
             # (residuals are recomputed, so 10% slack above tol)
             method = "lobpcg on the GPU"
@@ -472,3 +496,11 @@ def _spectral_layout(
             f"{graph.shape[0]} cells, likely because of too small an eigengap. Start from a PCA instead with "
             f"init='pca' (init_pos='pca' in piu_mosso.tl.umap), or pass start coordinates"
         ) from error
+
+
+def validate_spectral_solver(spectral_solver, use_gpu):
+    """Check the solver before loading CUDA or building the graph Laplacian."""
+    if spectral_solver not in ("auto", "lobpcg", "lanczos"):
+        raise ValueError("spectral_solver must be 'auto', 'lobpcg' or 'lanczos'")
+    if spectral_solver != "auto" and not use_gpu:
+        raise ValueError("An explicit spectral_solver requires use_gpu=True")
