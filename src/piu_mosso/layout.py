@@ -120,8 +120,9 @@ def umap_embedding(
         Run the spectral start (connected components of 10,000 cells or more) and the layout on the first visible
         CUDA GPU with CuPy (install the cuda12 or cuda13 extra). The start draws the same random numbers as on the
         CPU, and the GPU layout (piu_mosso.gpu_layout) follows umap-learn's per-edge updates and schedule, but its
-        results never equal the CPU path's: updates are synchronous within each of 16 launches per epoch, a cell's
-        summed move per launch is clipped to 4 times the learning rate, negative samples come from a counter hash, and
+        results never equal the CPU path's: updates are synchronous within each chunk of edges (8 chunks per epoch for
+        1,024 through 8,192 cells, 16 otherwise). A cell's
+        summed move per chunk is clipped to 4 times the learning rate, negative samples come from a counter hash, and
         steps are summed in fixed point. The layout is repeatable: from the same
         start, the same random_state gives the same layout on the same GPU model with the same CUDA and CuPy versions
         (a spectral start can itself vary where the graph has several connected components, as on the CPU). Missing

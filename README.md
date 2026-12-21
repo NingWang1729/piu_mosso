@@ -33,7 +33,8 @@ pip install "piu-mosso[cuda12]"   # or "piu-mosso[cuda13]"
 Then pass `use_gpu=True` to `piu_mosso.tl.umap` or `piu_mosso.umap_embedding`. Without CuPy that raises ImportError
 naming the extras (Python's convention for a missing optional dependency); without a usable GPU, RuntimeError. The GPU
 layout follows umap-learn's updates and scanpy's defaults, moving both cells of each sampled edge, but it is not equal
-to the CPU layout: updates are synchronous within each of 16 launches per epoch, a cell's summed move per launch is
+to the CPU layout: updates are synchronous within each chunk of edges (8 chunks per epoch for 1,024 through
+8,192 cells, 16 otherwise). A cell's summed move per chunk is
 clipped to 4 times the learning rate, negative samples are drawn differently, and steps are summed in fixed point. In
 exchange the layout is repeatable: from the same start, the same `random_state` gives the same layout on the same GPU
 model with the same CUDA and CuPy versions (the CPU's parallel layout varies from run to run). The spectral start

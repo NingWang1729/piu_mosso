@@ -141,7 +141,7 @@ def test_layout_keeps_clusters_as_umap_learn_does():
 def test_a_cell_with_many_edges_keeps_the_layout_bounded(monkeypatch):
     # A hub joined to 5,000 cells sums thousands of clipped steps per launch; with 2 launches per epoch the layout
     # must still stay finite and of the start's size
-    monkeypatch.setattr(piu_mosso.gpu_layout, "CHUNKS", 2)
+    monkeypatch.setattr(piu_mosso.gpu_layout, "_chunk_count", lambda _: 2)
     n = 5001
     head = np.concatenate([np.zeros(n - 1), np.arange(1, n)]).astype(np.int32)
     tail = np.concatenate([np.arange(1, n), np.zeros(n - 1)]).astype(np.int32)
@@ -165,3 +165,31 @@ def test_mismatched_edge_arrays_raise():
     head, tail, weights, start = disjoint_edges(10)
     with pytest.raises(ValueError, match="one entry per edge"):
         optimize_layout_gpu(start, head, tail[:-1], 5, make_epochs_per_sample(weights, 5), A, B, SEEDS)
+
+
+@needs_gpu
+def test_odd_edge_count_on_a_custom_stream():
+    """A call starts its own schedule even when the preceding call used a different stream and epoch count."""
+    import cupy
+
+    head, tail, weights, start = disjoint_edges(37)
+    eps = make_epochs_per_sample(weights, 31)
+    args = (start, head, tail, 31, eps, A, B, SEEDS)
+    expected = optimize_layout_gpu(*args, initial_alpha=0.7)
+    with cupy.cuda.Stream(non_blocking=True):
+        # No positive edge is due in epoch zero.
+        first = optimize_layout_gpu(start, head, tail, np.uint64(1), eps, A, B, SEEDS)
+        actual = optimize_layout_gpu(*args, initial_alpha=0.7)
+    np.testing.assert_array_equal(first, start)
+    np.testing.assert_array_equal(actual, expected)
+
+
+@pytest.mark.parametrize("cells, expected", [(1023, 16), (1024, 8), (8192, 8), (8193, 16)])
+def test_layout_chunks(cells, expected):
+    assert piu_mosso.gpu_layout._chunk_count(cells) == expected
+
+
+def test_epoch_counter_overflow_raises_before_allocation():
+    head, tail, weights, start = disjoint_edges(10)
+    with pytest.raises(ValueError, match="n_epochs"):
+        optimize_layout_gpu(start, head, tail, 2**31, weights, A, B, SEEDS)
