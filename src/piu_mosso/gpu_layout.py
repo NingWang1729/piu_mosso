@@ -1,5 +1,5 @@
 """
-The UMAP layout on a GPU: umap-learn's Euclidean layout with move_other, as one CUDA kernel (CuPy), repeatable.
+The UMAP layout on a GPU: umap-learn's Euclidean layout with move_other, with CUDA Graphs (CuPy), repeatable.
 
 piu_mosso: fast single-cell utilities
 Copyright (C) 2026 Ning Wang
@@ -19,12 +19,6 @@ along with this program.  If not, see <https://www.gnu.org/licenses/>.
 """
 
 import numpy as np
-
-# Kernel launches per epoch. Each launch covers a sixteenth of the edges (in a seeded random order) and computes
-# every step from the positions at its start, so updates are synchronous within a launch and sequential between
-# launches. With one launch per epoch a cell with many edges sums many clipped steps at once and the layout
-# overshoots; 16 launches keep the layout's quality while costing little time.
-CHUNKS = 16
 
 # A cell's summed move per launch is clipped to this many times the learning rate per coordinate, umap-learn's clip of
 # one step. Sequential updates would see a cell move after each step; summed at once, a hub cell's thousands of
@@ -65,13 +59,20 @@ __device__ __forceinline__ void add(long long* sums, long long index, float step
 
 // One launch: every due edge of [first, end) as umap-learn's _optimize_layout_euclidean_single_epoch, reading
 // positions, writing steps to sums
-extern "C" __global__ void layout_edges(
+// A fixed width lets the compiler unroll the coordinate loops for 2D plots.
+// The zero specialization handles every other width with the same algorithm.
+template<int FixedDim>
+__global__ void layout_edges(
     const float* positions, long long* sums, const int* head, const int* tail, const double* epochs_per_sample,
-    double* next_sample, double* next_negative, long long first, long long end, int n_cells, int dim, float a,
-    float b, float gamma, float alpha, int epoch, double negative_sample_rate, unsigned long long seed, double scale)
+    double* next_sample, double* next_negative, long long first, long long end, int n_cells, int width, float a,
+    float b, float gamma, const int* current_epoch, const double* rates, double negative_sample_rate,
+    unsigned long long seed, double scale)
 {
     long long i = first + (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    const int dim = FixedDim ? FixedDim : width;
+    int epoch = *current_epoch;
     if (i >= end || next_sample[i] > (double)epoch) return;
+    float alpha = (float)rates[epoch];
     long long j = head[i], k = tail[i];
     float current[8];  // MAX_COMPONENTS
     float d2 = 0.0f;
@@ -119,11 +120,17 @@ extern "C" __global__ void layout_edges(
 
 // After a launch: add the fixed-point sums to the positions, each coordinate's sum clipped to max_step, and clear them
 extern "C" __global__ void apply_sums(float* positions, long long* sums, long long n_values, double scale,
-                                      double max_step) {
+                                      const int* current_epoch, const double* rates, double max_move) {
+    double max_step = max_move * rates[*current_epoch];
     long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n_values) return;
     positions[i] += (float)fmin(fmax((double)sums[i] / scale, -max_step), max_step);
     sums[i] = 0;
+}
+
+// Only advance after all chunks have read the current epoch and learning rate.
+extern "C" __global__ void advance_epoch(int* current_epoch) {
+    ++*current_epoch;
 }
 """
 
@@ -165,6 +172,12 @@ def check_memory(n_cells, n_edges, n_components):
         )
 
 
+def _chunk_count(n_cells):
+    # Each chunk moves cells before the next reads them. Too few updates let hubs
+    # overshoot. Eight retained neighborhood quality in the tested size range.
+    return 8 if 1024 <= n_cells <= 8192 else 16
+
+
 def optimize_layout_gpu(
     embedding, head, tail, n_epochs, epochs_per_sample, a, b, rng_state, gamma=1.0, initial_alpha=1.0,
     negative_sample_rate=5.0,
@@ -178,8 +191,8 @@ def optimize_layout_gpu(
     gradients and the per-coordinate clip at 4 before the learning rate, which falls linearly from initial_alpha as
     in umap-learn. negative_sample_rate=0 means no negative samples. It differs from umap-learn in three ways, so its
     results never equal umap-learn's or the CPU path's:
-    - updates are synchronous within each of CHUNKS launches per epoch (all steps of a launch use the positions at
-      its start), and sequential between launches, over the edges in a seeded random order; a cell's summed move per
+    - updates are synchronous within each chunk of edges (all steps in a chunk use the positions at
+      its start), and sequential between chunks, over the edges in a seeded random order; a cell's summed move per
       launch is clipped to MAX_MOVE times the learning rate per coordinate (the bound of one step in umap-learn);
     - negative-sample cells come from a hash of (seed, epoch, edge, sample), not umap-learn's per-cell generator;
     - steps are summed in fixed point (resolution 2^-32), so the result does not depend on thread order: the same
@@ -189,6 +202,9 @@ def optimize_layout_gpu(
     rng_state: umap-learn's three int64 layout seeds. The hash seed is s0 + 2^32 s1 (each modulo 2^32), and the edge
     order is a permutation by numpy's default_rng seeded with the three seeds modulo 2^32.
     """
+    n_epochs = int(n_epochs)
+    if not 1 <= n_epochs < 2**31:
+        raise ValueError("The GPU epoch counter requires 1 <= n_epochs < 2^31")
     n_cells, dim = embedding.shape
     n_edges = len(head)
     check_layout_arguments(n_cells, dim, negative_sample_rate)
@@ -201,7 +217,7 @@ def optimize_layout_gpu(
     # CuPy is imported here, not at module level: piu_mosso imports without it
     import cupy
 
-    layout_edges, apply_sums = _kernels()
+    layout_edges, apply_sums, advance_epoch = _kernels(dim)
 
     # Edges in a seeded random order (on the host, so the device holds no permutation), then on the device
     seeds = [int(seed) % 2**32 for seed in rng_state]
@@ -219,11 +235,20 @@ def optimize_layout_gpu(
         next_negative = cupy.full_like(epochs_per_sample, np.inf)
     sums = cupy.zeros(positions.size, dtype=cupy.int64)
     hash_seed = np.uint64(seeds[0] + 2**32 * seeds[1])
-    bounds = np.linspace(0, n_edges, CHUNKS + 1).astype(np.int64)
+    bounds = np.linspace(0, n_edges, _chunk_count(n_cells) + 1).astype(np.int64)
     apply_blocks = (positions.size + THREADS_PER_BLOCK - 1) // THREADS_PER_BLOCK
 
-    alpha = initial_alpha
-    for epoch in range(n_epochs):
+    # Capture one epoch per call. Replays keep the same device pointers, so the epoch and
+    # its learning rate have to be read on the GPU. The first two epochs use the initial rate.
+    epoch = cupy.zeros(1, dtype=cupy.int32)
+    rates = cupy.asarray(np.array([initial_alpha] + [
+        initial_alpha * (1.0 - i / n_epochs) for i in range(n_epochs - 1)
+    ], dtype=np.float64))
+
+    # CUDA cannot capture on the default stream. Capture records work without running it.
+    # Replay on the caller's stream to stay ordered with the input copies and final read.
+    with cupy.cuda.Stream(non_blocking=True) as capture:
+        capture.begin_capture()
         for first, end in zip(bounds[:-1], bounds[1:]):
             blocks = int(end - first + THREADS_PER_BLOCK - 1) // THREADS_PER_BLOCK
             if blocks == 0:
@@ -232,22 +257,25 @@ def optimize_layout_gpu(
                 (blocks,), (THREADS_PER_BLOCK,),
                 (positions, sums, head, tail, epochs_per_sample, next_sample, next_negative, np.int64(first),
                  np.int64(end), np.int32(n_cells), np.int32(dim), np.float32(a), np.float32(b), np.float32(gamma),
-                 np.float32(alpha), np.int32(epoch), np.float64(negative_sample_rate), hash_seed,
+                 epoch, rates, np.float64(negative_sample_rate), hash_seed,
                  np.float64(FIXED_POINT_SCALE)),
             )
             apply_sums((apply_blocks,), (THREADS_PER_BLOCK,),
                        (positions, sums, np.int64(positions.size), np.float64(FIXED_POINT_SCALE),
-                        np.float64(MAX_MOVE * alpha)))
-        # umap-learn sets the next epoch's learning rate after each epoch (so epochs 0 and 1 both use initial_alpha)
-        alpha = initial_alpha * (1.0 - epoch / n_epochs)
+                        epoch, rates, np.float64(MAX_MOVE)))
+        advance_epoch((1,), (1,), (epoch,))
+        graph = capture.end_capture()
+    for _ in range(n_epochs):
+        graph.launch()
     return cupy.asnumpy(positions)
 
 
-def _kernels():
-    """The compiled layout_edges and apply_sums kernels (compiled at the first call)."""
+def _kernels(dim=2):
+    """Compile both edge kernels together before recording the epoch."""
     import cupy
 
     global _module
     if _module is None:
-        _module = cupy.RawModule(code=_SOURCE)
-    return _module.get_function("layout_edges"), _module.get_function("apply_sums")
+        _module = cupy.RawModule(code=_SOURCE, name_expressions=("layout_edges<2>", "layout_edges<0>"))
+    edges = "layout_edges<2>" if dim == 2 else "layout_edges<0>"
+    return tuple(_module.get_function(name) for name in (edges, "apply_sums", "advance_epoch"))

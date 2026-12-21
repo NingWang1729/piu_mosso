@@ -153,7 +153,7 @@ def test_gpu_layout_has_the_cpu_eigenvectors(gpu_solves):
     # the solvers' tolerance (eigsh on the CPU, lobpcg on the GPU, both 1e-4)
     X, graph = clustered_graph(1, 12_000, 1.0)
     cpu = spectral_layout(X, graph, 2, check_random_state(0))
-    gpu = spectral_layout(X, graph, 2, check_random_state(0), use_gpu=True)
+    gpu = spectral_layout(X, graph, 2, check_random_state(0), use_gpu=True, spectral_solver="lobpcg")
     # Solved once, on the GPU, at the GPU's default tolerance
     assert gpu_solves == [(12_000, 1e-5)]
     assert gpu.shape == cpu.shape
@@ -211,3 +211,137 @@ def test_running_out_of_gpu_memory_raises_naming_the_alternatives(monkeypatch):
     X, graph = clustered_graph(1, 1000, 1.0)
     with pytest.raises(RuntimeError, match="use_gpu=False.*init='pca'"):
         spectral_layout(X, graph, 2, check_random_state(0), use_gpu=True)
+
+
+def test_lanczos_checks_the_edges_of_the_retained_space():
+    # Repeated eigenvalues within the plotted plane are harmless. A tie with the
+    # first discarded direction makes the choice of plane ambiguous.
+    valid = piu_mosso.gpu_spectral._valid_lanczos
+    vectors = np.eye(4)
+    degrees = vectors[:, 0]
+    residuals = np.zeros(4)
+    values = np.array([0., 0.1, 0.1, 0.2])
+    assert valid(values, vectors, residuals, degrees)
+    assert not valid(np.array([0., 0.1, 0.2, 0.2]), vectors, residuals, degrees)
+    assert not valid(values, vectors, residuals, vectors[:, 1])
+    assert not valid(values, vectors, residuals + np.nan, degrees)
+    assert not valid(values, vectors, residuals + 1e-4, degrees)
+
+
+@needs_gpu
+def test_auto_uses_lanczos_on_a_separated_graph(gpu_solves):
+    X, graph = clustered_graph(1, 12_000, 1.0)
+    reference = spectral_layout(X, graph, 2, check_random_state(0))
+    auto = spectral_layout(X, graph, 2, check_random_state(0), use_gpu=True)
+    explicit = spectral_layout(X, graph, 2, check_random_state(0), use_gpu=True, spectral_solver="lanczos")
+    assert gpu_solves == []
+    np.testing.assert_array_equal(auto, explicit)
+    assert subspace_cosines(auto, reference).min() > 0.999
+
+
+@needs_gpu
+@pytest.mark.parametrize("n, fallback", [(8192, "cpu"), (12_000, "lobpcg")])
+def test_rejected_lanczos_preserves_seeded_fallback(monkeypatch, n, fallback):
+    X, graph = clustered_graph(1, n, 1.0)
+    monkeypatch.setattr(piu_mosso.gpu_spectral, "_valid_lanczos", lambda *args: False)
+    starts = []
+    solve = piu_mosso.gpu_spectral.lobpcg_eigenpairs
+
+    def record_start(graph, degrees, start, **kwargs):
+        starts.append(start.copy())
+        return solve(graph, degrees, start, **kwargs)
+
+    monkeypatch.setattr(piu_mosso.gpu_spectral, "lobpcg_eigenpairs", record_start)
+    rng = check_random_state(7)
+    expected_rng = check_random_state(7)
+    # GPU fallback retains the uncapped CPU start even when CPU-only calls use the new cap.
+    kwargs = dict(n_lanczos_vectors="sqrt") if fallback == "cpu" else dict(use_gpu=True, spectral_solver="lobpcg")
+    expected = spectral_layout(X, graph, 2, expected_rng, **kwargs)
+    with pytest.warns(UserWarning, match="Lanczos"):
+        actual = spectral_layout(X, graph, 2, rng, use_gpu=True)
+    if fallback == "cpu":
+        np.testing.assert_array_equal(actual, expected)
+    else:
+        np.testing.assert_array_equal(starts[0], starts[1])
+        # Repeated GPU reductions can differ in the last digits of float64.
+        np.testing.assert_allclose(actual, expected, atol=1e-11, rtol=0)
+    assert rng.rand() == expected_rng.rand()
+    with pytest.raises(RuntimeError, match="Lanczos"):
+        spectral_layout(X, graph, 2, check_random_state(7), use_gpu=True, spectral_solver="lanczos")
+
+
+@needs_gpu
+def test_weak_bridge_requires_an_accurate_plane_or_rejection():
+    from scipy.linalg import eigh_tridiagonal
+
+    # A near-disconnected path can return plausible eigenvalues while missing
+    # the direction separating the two halves. Compare to a direct solution.
+    edges = np.ones(999)
+    edges[499] = 1e-4
+    graph = scipy.sparse.diags([edges, edges], [-1, 1])
+    laplacian, degrees = scipy.sparse.csgraph.laplacian(graph, normed=True, return_diag=True)
+    _, reference = eigh_tridiagonal(
+        laplacian.diagonal(), laplacian.diagonal(1), select="i", select_range=(0, 2)
+    )
+    result = piu_mosso.gpu_spectral.lanczos_layout(laplacian.tocsr(), degrees, 2, 0, 4096, auto=True)
+    if result is not None:
+        assert subspace_cosines(result, reference[:, 1:]).min() > 0.999
+
+
+@needs_gpu
+def test_lanczos_out_of_memory_retries_only_in_auto(monkeypatch):
+    import cupy
+
+    import cupyx.scipy.sparse.linalg
+
+    def out_of_memory(*args, **kwargs):
+        raise cupy.cuda.memory.OutOfMemoryError(2**40, 0)
+
+    monkeypatch.setattr(cupyx.scipy.sparse.linalg, "eigsh", out_of_memory)
+    X, graph = clustered_graph(1, 8192, 1.0)
+    with pytest.warns(UserWarning, match="CPU"):
+        result = spectral_layout(X, graph, 2, check_random_state(0), use_gpu=True)
+    assert np.isfinite(result).all()
+    with pytest.raises(cupy.cuda.memory.OutOfMemoryError):
+        spectral_layout(X, graph, 2, check_random_state(0), use_gpu=True, spectral_solver="lanczos")
+
+
+@pytest.mark.parametrize("large", [8192, 100_001])
+def test_auto_selects_per_component(monkeypatch, large):
+    # Exercise dispatch without a device. One component is too small for auto,
+    # while the other reaches Lanczos and must not be passed to LOBPCG.
+    monkeypatch.setattr(piu_mosso.spectral, "check_cupy", lambda: None)
+    sizes = []
+
+    def solve(L, *args, **kwargs):
+        sizes.append(L.shape[0])
+        return np.ones((L.shape[0], 2))
+
+    monkeypatch.setattr(piu_mosso.gpu_spectral, "lanczos_layout", solve)
+    monkeypatch.setattr(piu_mosso.gpu_spectral, "lobpcg_eigenpairs", lambda *a, **kw: pytest.fail("unexpected LOBPCG"))
+    small = 100
+    graphs = [scipy.sparse.diags([np.ones(n - 1)] * 2, [-1, 1]) for n in (small, large)]
+    graph = scipy.sparse.block_diag(graphs)
+    X = np.arange(small + large).reshape(-1, 1)
+    result = spectral_layout(X, graph, 2, check_random_state(0), use_gpu=True)
+    assert sizes == [large]
+    assert np.isfinite(result).all()
+
+
+@pytest.mark.parametrize("limit, width", [(5000, 60), (10_500, 100)])
+def test_explicit_width_cannot_overflow_arpack(monkeypatch, limit, width):
+    X, graph = clustered_graph(1, 100, 1.0)
+    monkeypatch.setattr(piu_mosso.spectral, "ARPACK_MAX_ENTRIES", limit)
+    with pytest.raises(ValueError, match="ARPACK"):
+        spectral_layout(X, graph, 2, check_random_state(0), n_lanczos_vectors=width)
+
+
+@pytest.mark.parametrize("gpu", [False, True])
+def test_unused_lanczos_width_warns(monkeypatch, gpu):
+    X, graph = clustered_graph(1, 100, 1.0)
+    monkeypatch.setattr(piu_mosso.spectral, "check_cupy", lambda: None)
+    if not gpu:
+        monkeypatch.setattr(piu_mosso.spectral, "choose_eigensolver", lambda n, dim: "lobpcg")
+    with pytest.warns(UserWarning, match="n_lanczos_vectors"):
+        result = spectral_layout(X, graph, 2, check_random_state(0), use_gpu=gpu, n_lanczos_vectors=32)
+    assert np.isfinite(result).all()

@@ -162,8 +162,10 @@ def test_umap_passes_use_gpu_and_records_it(monkeypatch):
     )
     adata = clustered_adata()
     piu_mosso.pp.neighbors(adata, use_rep="X_pca")
-    piu_mosso.tl.umap(adata, use_gpu=True)
+    piu_mosso.tl.umap(adata, use_gpu=True, spectral_solver="lobpcg")
     assert calls[-1]["use_gpu"] is True
+    assert calls[-1]["spectral_solver"] == "lobpcg"
+    assert adata.uns["umap"]["params"]["spectral_solver"] == "lobpcg"
     assert adata.uns["umap"]["params"]["use_gpu"] is True
     piu_mosso.tl.umap(adata)
     assert calls[-1]["use_gpu"] is False
@@ -180,3 +182,39 @@ def test_gpu_umap_end_to_end_repeats():
     assert first.shape == (3000, 2) and np.all(np.isfinite(first))
     piu_mosso.tl.umap(adata, init_pos="pca", use_gpu=True)
     np.testing.assert_array_equal(adata.obsm["X_umap"], first)
+
+
+@pytest.mark.parametrize(
+    "options, expected",
+    [
+        ({}, [(400, 20), (8100, 64)]),
+        ({"n_lanczos_vectors": "sqrt"}, [(400, 20), (8100, 90)]),
+        ({"n_lanczos_vectors": 128}, [(400, 128), (8100, 128)]),
+        ({"n_lanczos_vectors": 512}, [(400, 400), (8100, 512)]),
+    ],
+)
+def test_cpu_lanczos_workspace(monkeypatch, options, expected):
+    # Two connected components exercise the full path from tl.umap to the individual CPU solves.
+    import scipy.sparse as sp
+
+    sizes = (8100, 400)
+    graphs = [sp.diags([np.ones(n - 1)] * 2, [-1, 1]) for n in sizes]
+    adata = ad.AnnData(np.arange(sum(sizes), dtype=np.float32)[:, None])
+    adata.obsp["connectivities"] = sp.block_diag(graphs, format="csr", dtype=np.float32)
+    adata.uns["neighbors"] = {"params": {"use_rep": "X", "metric": "euclidean"}}
+    widths = []
+
+    def record(matrix, k, *, ncv, **kwargs):
+        widths.append((matrix.shape[0], ncv))
+        return np.arange(k), np.random.default_rng(0).normal(size=(matrix.shape[0], k))
+
+    monkeypatch.setattr(sp.linalg, "eigsh", record)
+    piu_mosso.tl.umap(adata, maxiter=2, **options)
+    assert sorted(widths) == expected
+    assert adata.uns["umap"]["params"].get("n_lanczos_vectors") == options.get("n_lanczos_vectors")
+
+
+@pytest.mark.parametrize("value", [0, 3, True, 3.5, "full"])
+def test_invalid_cpu_lanczos_workspace(value):
+    with pytest.raises(ValueError, match="n_lanczos_vectors"):
+        piu_mosso.umap_embedding(np.ones((4, 2)), np.eye(4), n_lanczos_vectors=value)

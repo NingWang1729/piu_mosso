@@ -104,6 +104,10 @@ def knn(X, k, *, exact_max_cells=None, use_gpu=False, random_state=0):
     gpu_resources = faiss.StandardGpuResources() if use_gpu else None
 
     if len(X) <= exact_max_cells:
+        # A single batch cannot overlap transfers with the next batch. Registering
+        # FAISS's pinned host buffer can take longer than the whole search.
+        if use_gpu and len(X) <= GPU_BATCH_SIZE:
+            gpu_resources.setPinnedMemory(0)
         index = _build_index(faiss.IndexFlatL2(X.shape[1]), X, gpu_resources)
     else:
         index = _build_ivf_index(X, gpu_resources, rng, random_state)

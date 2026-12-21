@@ -1,5 +1,5 @@
 """
-The eigensolver of the spectral start on a GPU: CuPy's LOBPCG on the graph's normalized Laplacian.
+CuPy Lanczos and LOBPCG for the normalized graph Laplacian.
 
 piu_mosso: fast single-cell utilities
 Copyright (C) 2026 Ning Wang
@@ -19,6 +19,62 @@ along with this program.  If not, see <https://www.gnu.org/licenses/>.
 """
 
 import numpy as np
+
+# Pilot sweeps on normalized graphs found a 64-vector basis sufficient for
+# separated directions. Cap work at 64 basis lengths before checking the result.
+LANCZOS_BASIS = 64
+LANCZOS_MAXITER = 64 * LANCZOS_BASIS
+# Aim one order tighter than the acceptance cap to allow for roundoff when
+# recomputing residuals on the host. The cap is ten times tighter than LOBPCG's.
+LANCZOS_TOL = 1e-7
+RESIDUAL_CAP = 1e-6
+# Require a 100-fold margin relative to the nearest outside direction. This
+# screens weak bridges where a small absolute residual can hide a rotated plane.
+RESIDUAL_GAP_RATIO = 0.01
+# Use the same minimum cosine as the CPU/GPU subspace comparison. Orthonormality
+# should hold to at least the absolute accuracy required for the residuals.
+MIN_TRIVIAL_COSINE = 0.999
+ORTHOGONALITY_TOL = 1e-6
+
+
+def lanczos_layout(laplacian, sqrt_deg, dim, tol, maxiter, *, auto):
+    """Return the plotting directions, or None if the GPU solve cannot be trusted."""
+    import cupy
+    from cupyx.scipy.sparse import csr_matrix
+    from cupyx.scipy.sparse.linalg import eigsh
+
+    # Request one direction beyond the plotted space to measure its separation.
+    # A fixed, nonconstant start reduces the risk of missing modes on symmetric
+    # graphs and leaves the caller's random stream unchanged on a retry.
+    start = np.random.default_rng(0).normal(size=laplacian.shape[0])
+    try:
+        values, vectors = eigsh(
+            csr_matrix(laplacian), k=dim + 2, which="SA", ncv=LANCZOS_BASIS, v0=cupy.asarray(start),
+            tol=min(tol or LANCZOS_TOL, LANCZOS_TOL), maxiter=maxiter or LANCZOS_MAXITER,
+        )
+    except cupy.cuda.memory.OutOfMemoryError:
+        if auto:
+            return None
+        raise
+    values, vectors = cupy.asnumpy(values), cupy.asnumpy(vectors)
+    # CuPy may return the last iterate without reporting nonconvergence.
+    residuals = np.linalg.norm(laplacian @ vectors - vectors * values, axis=0)
+    if not _valid_lanczos(values, vectors, residuals, sqrt_deg):
+        return None
+    return vectors[:, 1:-1]
+
+
+def _valid_lanczos(values, vectors, residuals, sqrt_deg):
+    """Check the constant mode, orthogonality, and separation of the retained subspace."""
+    # The first eigenvector is proportional to sqrt(degree), up to sign. Only
+    # gaps at the two boundaries matter: a rotation inside the plane is fine.
+    gap = min(values[1] - values[0], values[-1] - values[-2])
+    return (
+        gap > 0
+        and residuals.max() <= min(RESIDUAL_CAP, RESIDUAL_GAP_RATIO * gap)
+        and abs(vectors[:, 0] @ sqrt_deg) >= MIN_TRIVIAL_COSINE * np.linalg.norm(sqrt_deg)
+        and np.allclose(vectors.T @ vectors, np.eye(len(values)), atol=ORTHOGONALITY_TOL, rtol=0)
+    )
 
 
 def lobpcg_eigenpairs(graph, sqrt_deg, X, tol, maxiter):
