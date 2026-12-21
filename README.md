@@ -41,6 +41,25 @@ model with the same CUDA and CuPy versions (the CPU's parallel layout varies fro
 itself can vary between runs where the graph has several connected components (their placement), on the GPU as on the
 CPU.
 
+### CPU spectral initialization
+
+The CPU solver chooses its Lanczos workspace separately for each connected component.
+For a two-dimensional layout, the default uses the integer square root of the component
+size, with a minimum of 7 and a maximum of 64 vectors. To use more vectors, pass
+`n_lanczos_vectors` to either UMAP entry point.
+
+```python
+piu_mosso.tl.umap(adata)                             # automatic, capped at 64 in 2D
+piu_mosso.tl.umap(adata, n_lanczos_vectors="sqrt")   # umap-learn's uncapped rule
+piu_mosso.tl.umap(adata, n_lanczos_vectors=128)      # request 128 vectors directly
+```
+
+For higher dimensions, the automatic and square-root rules keep a minimum of
+`2 * (n_components + 1) + 1` even if that exceeds 64. An explicit integer must exceed
+`n_components + 1`. Each component uses at most one vector per cell. A wider basis costs
+more memory and can change the layout even with a fixed seed. GPU layouts and large
+components that use LOBPCG keep their own settings.
+
 ### GPU spectral initialization
 
 Both UMAP entry points accept `spectral_solver` with `use_gpu=True` and a spectral start.
@@ -123,7 +142,8 @@ bash tests/run_tests.sh [pytest arguments]   # in the active environment
 ## Third-party code
 
 src/piu_mosso/spectral.py holds a copy of umap-learn's spectral layout (umap/spectral.py, version 0.5.12), adapted for
-GPU solver selection and failure handling. umap-learn is Copyright (c) 2017, Leland McInnes, under the BSD 3-Clause License; the full notice
+CPU and GPU solver selection and failure handling. umap-learn is Copyright (c) 2017, Leland McInnes, under the
+BSD 3-Clause License. The full notice
 is at the top of that file.
 
 src/piu_mosso/layout.py follows umap-learn's simplicial_set_embedding (umap/umap_.py) step by step, under the same

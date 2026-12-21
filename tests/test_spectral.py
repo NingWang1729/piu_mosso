@@ -254,7 +254,8 @@ def test_rejected_lanczos_preserves_seeded_fallback(monkeypatch, n, fallback):
     monkeypatch.setattr(piu_mosso.gpu_spectral, "lobpcg_eigenpairs", record_start)
     rng = check_random_state(7)
     expected_rng = check_random_state(7)
-    kwargs = {} if fallback == "cpu" else dict(use_gpu=True, spectral_solver="lobpcg")
+    # GPU fallback retains the uncapped CPU start even when CPU-only calls use the new cap.
+    kwargs = dict(n_lanczos_vectors="sqrt") if fallback == "cpu" else dict(use_gpu=True, spectral_solver="lobpcg")
     expected = spectral_layout(X, graph, 2, expected_rng, **kwargs)
     with pytest.warns(UserWarning, match="Lanczos"):
         actual = spectral_layout(X, graph, 2, rng, use_gpu=True)
@@ -324,4 +325,23 @@ def test_auto_selects_per_component(monkeypatch, large):
     X = np.arange(small + large).reshape(-1, 1)
     result = spectral_layout(X, graph, 2, check_random_state(0), use_gpu=True)
     assert sizes == [large]
+    assert np.isfinite(result).all()
+
+
+@pytest.mark.parametrize("limit, width", [(5000, 60), (10_500, 100)])
+def test_explicit_width_cannot_overflow_arpack(monkeypatch, limit, width):
+    X, graph = clustered_graph(1, 100, 1.0)
+    monkeypatch.setattr(piu_mosso.spectral, "ARPACK_MAX_ENTRIES", limit)
+    with pytest.raises(ValueError, match="ARPACK"):
+        spectral_layout(X, graph, 2, check_random_state(0), n_lanczos_vectors=width)
+
+
+@pytest.mark.parametrize("gpu", [False, True])
+def test_unused_lanczos_width_warns(monkeypatch, gpu):
+    X, graph = clustered_graph(1, 100, 1.0)
+    monkeypatch.setattr(piu_mosso.spectral, "check_cupy", lambda: None)
+    if not gpu:
+        monkeypatch.setattr(piu_mosso.spectral, "choose_eigensolver", lambda n, dim: "lobpcg")
+    with pytest.warns(UserWarning, match="n_lanczos_vectors"):
+        result = spectral_layout(X, graph, 2, check_random_state(0), use_gpu=gpu, n_lanczos_vectors=32)
     assert np.isfinite(result).all()

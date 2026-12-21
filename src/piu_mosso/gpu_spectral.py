@@ -65,7 +65,7 @@ def lanczos_layout(laplacian, sqrt_deg, dim, tol, maxiter, *, auto):
 
 
 def _valid_lanczos(values, vectors, residuals, sqrt_deg):
-    """Check the constant mode, orthogonality and separation of the retained subspace."""
+    """Check the constant mode, orthogonality, and separation of the retained subspace."""
     # The first eigenvector is proportional to sqrt(degree), up to sign. Only
     # gaps at the two boundaries matter: a rotation inside the plane is fine.
     gap = min(values[1] - values[0], values[-1] - values[-2])

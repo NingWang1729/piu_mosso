@@ -218,3 +218,10 @@ def test_serial_option_warns_on_the_gpu():
 def test_incompatible_spectral_solver_raises_before_gpu_setup(solver, gpu, init):
     with pytest.raises(ValueError, match="spectral_solver"):
         umap_embedding(np.ones((10, 2)), scipy.sparse.eye(10), use_gpu=gpu, init=init, spectral_solver=solver)
+
+
+def test_pca_ignores_cpu_lanczos_width():
+    X, graph = clustered_graph()
+    with pytest.warns(UserWarning, match="n_lanczos_vectors"):
+        result = umap_embedding(X, graph, init="pca", n_epochs=5, n_lanczos_vectors=32)
+    assert np.isfinite(result).all()

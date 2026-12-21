@@ -69,12 +69,13 @@ def umap_embedding(
     random_state=0,
     use_gpu=False,
     spectral_solver="auto",
+    n_lanczos_vectors="auto",
 ):
     """
     The UMAP layout of a fuzzy neighbour graph (e.g. umap_connectivities), with scanpy's and umap-learn's defaults.
 
-    This is umap-learn's simplicial_set_embedding (as sc.tl.umap calls it) with two differences. The layout's
-    stochastic gradient descent runs in parallel by default (umap-learn's optimize_layout_euclidean with
+    This is umap-learn's simplicial_set_embedding (as sc.tl.umap calls it) with a bounded CPU spectral workspace.
+    The layout's stochastic gradient descent runs in parallel by default (umap-learn's optimize_layout_euclidean with
     parallel=True), and a failed spectral start raises instead of falling back to a random start. As in
     simplicial_set_embedding, each sampled edge moves both of its cells (move_other=True). The low-level default
     (False) halves the attraction and splits clusters into islands. With parallel=False, the result equals
@@ -134,6 +135,11 @@ def umap_embedding(
         With GPU spectral initialization, "auto" tries Lanczos on 2D components of at least
         8,192 cells. Otherwise or on failure it uses LOBPCG from 10,000 cells and CPU below.
         "lanczos" or "lobpcg" selects that GPU solver from 64 cells. Smaller components stay on CPU.
+    n_lanczos_vectors
+        For a CPU component of size n, "auto" caps int(sqrt(n)) at 64. "sqrt" removes that cap.
+        Both rules retain the minimum of 2 * (n_components + 1) + 1. An integer greater than
+        n_components + 1 sets the width directly. All widths are limited to the component size.
+        Changing the width can change seeded layouts. GPU layouts and LOBPCG ignore it.
 
     Returns
     -------
@@ -141,9 +147,11 @@ def umap_embedding(
     """
     _check_shapes(X, connectivities)
     init = _canonicalize_init(init, connectivities.shape[0], n_components)
-    validate_spectral_solver(spectral_solver, use_gpu)
+    validate_spectral_solver(spectral_solver, use_gpu, n_lanczos_vectors, n_components)
     if spectral_solver != "auto" and (not isinstance(init, str) or init != "spectral"):
         raise ValueError("An explicit spectral_solver requires spectral initialization")
+    if n_lanczos_vectors != "auto" and (not isinstance(init, str) or init != "spectral"):
+        warnings.warn("n_lanczos_vectors is ignored without spectral initialization.")
     _check_n_epochs(n_epochs)
     if use_gpu:
         _check_gpu(connectivities.shape[0], n_components, negative_sample_rate, parallel)
@@ -154,7 +162,7 @@ def umap_embedding(
     graph, n_epochs = _pruned_graph(connectivities, n_epochs)
     if use_gpu:
         gpu_layout.check_memory(graph.shape[0], graph.nnz, n_components)
-    start = _start(X, graph, init, n_components, random_state, use_gpu, spectral_solver)
+    start = _start(X, graph, init, n_components, random_state, use_gpu, spectral_solver, n_lanczos_vectors)
     epochs_per_sample = make_epochs_per_sample(graph.data, n_epochs)
     layout_seeds = random_state.randint(INT32_MIN, INT32_MAX, 3).astype(np.int64)
 
@@ -268,7 +276,7 @@ def _pruned_graph(connectivities, n_epochs):
     return graph, n_epochs
 
 
-def _start(X, graph, init, n_components, random_state, use_gpu=False, spectral_solver="auto"):
+def _start(X, graph, init, n_components, random_state, use_gpu, spectral_solver, n_lanczos_vectors):
     """
     The start coordinates, before rescaling: spectral (on the GPU with use_gpu) or PCA (scaled to [-10, 10] plus
     noise), or the array.
@@ -277,7 +285,8 @@ def _start(X, graph, init, n_components, random_state, use_gpu=False, spectral_s
         return _jitter_duplicates(init, random_state)
     if init == "spectral":
         start = spectral_layout(
-            X, graph, n_components, random_state, use_gpu=use_gpu, spectral_solver=spectral_solver
+            X, graph, n_components, random_state, use_gpu=use_gpu,
+            spectral_solver=spectral_solver, n_lanczos_vectors=n_lanczos_vectors,
         )
     else:
         pca = TruncatedSVD if scipy.sparse.issparse(X) else PCA

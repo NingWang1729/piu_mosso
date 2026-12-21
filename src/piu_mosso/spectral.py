@@ -74,6 +74,8 @@ from piu_mosso._cupy import check_cupy
 ARPACK_MAX_ENTRIES = 2**31 - 1
 # umap-learn's own switch from eigsh to lobpcg
 UMAP_LOBPCG_MIN_VERTICES = 2_000_000
+# Limit the automatic 2D float64 basis to 512 bytes per cell. Higher dimensions keep their minimum.
+CPU_LANCZOS_CAP = 64
 # Leave small components on CPU to avoid GPU setup costs.
 AUTO_LANCZOS_MIN_CELLS = 8192
 # Below this size LOBPCG setup costs more than the CPU solve in automatic mode.
@@ -89,7 +91,8 @@ def choose_eigensolver(n_vertices, dim):
     The eigensolver for the spectral layout of a connected graph of n_vertices in dim dimensions: "lobpcg" from
     umap-learn's 2,000,000 vertices on, or wherever eigsh's Lanczos basis would overflow ARPACK; else "eigsh".
 
-    eigsh keeps ncv = max(2 (dim + 1) + 1, int(sqrt(n_vertices))) Lanczos vectors of n_vertices values (the ncv
+    Keep the original switch even when the CPU cap reduces the workspace. Before capping, eigsh keeps
+    ncv = max(2 (dim + 1) + 1, int(sqrt(n_vertices))) Lanczos vectors of n_vertices values (the ncv
     umap-learn passes), one work array indexed with 32-bit integers. n_vertices x ncv passes 2^31 - 1 from about
     1,660,000 vertices on, where ARPACK crashes the process (a segmentation fault, not a Python error).
     """
@@ -97,6 +100,23 @@ def choose_eigensolver(n_vertices, dim):
     if n_vertices >= UMAP_LOBPCG_MIN_VERTICES or n_vertices * n_lanczos_vectors > ARPACK_MAX_ENTRIES:
         return "lobpcg"
     return "eigsh"
+
+
+def _lanczos_width(n, k, requested):
+    """Choose eigsh's workspace for one component. k includes the trivial eigenvector."""
+    if requested in ("auto", "sqrt"):
+        width = int(np.sqrt(n))
+        if requested == "auto":
+            width = min(width, CPU_LANCZOS_CAP)
+        width = max(2 * k + 1, width)
+    else:
+        width = int(requested)
+    width = min(n, width)
+    # An explicit width can exceed the square-root basis checked by choose_eigensolver.
+    # ARPACK indexes the basis and its symmetric WORKL array (ncv**2 + 8*ncv) with signed integers.
+    if max(n * width, width * (width + 8)) > ARPACK_MAX_ENTRIES:
+        raise ValueError("n_lanczos_vectors exceeds ARPACK's indexing limit. Choose a smaller width.")
+    return width
 
 
 def multi_component_layout(
@@ -113,6 +133,7 @@ def multi_component_layout(
     maxiter=0,
     use_gpu=False,
     spectral_solver="auto",
+    n_lanczos_vectors="auto",
 ):
     """Specialised layout algorithm for dealing with graphs with many connected components.
     This will first find relative positions for the components by spectrally embedding
@@ -214,6 +235,7 @@ def multi_component_layout(
                 maxiter=maxiter,
                 use_gpu=use_gpu,
                 spectral_solver=spectral_solver,
+                n_lanczos_vectors=n_lanczos_vectors,
             )
             expansion = data_range / np.max(np.abs(component_embedding))
             component_embedding *= expansion
@@ -235,6 +257,7 @@ def spectral_layout(
     maxiter=0,
     use_gpu=False,
     spectral_solver="auto",
+    n_lanczos_vectors="auto",
 ):
     """
     Given a graph compute the spectral embedding of the graph. This is
@@ -270,6 +293,11 @@ def spectral_layout(
         Otherwise or on rejection, use GPU LOBPCG from 10,000 cells and CPU below.
         Explicit GPU solvers apply from 64 cells, leaving tiny components on CPU.
 
+    n_lanczos_vectors: "auto", "sqrt", or int
+        CPU eigsh workspace per component. "auto" caps the square-root term at 64,
+        "sqrt" leaves it uncapped. An integer overrides both rules and must exceed dim + 1.
+        GPU layouts and LOBPCG ignore this option.
+
     Returns
     -------
     embedding: array of shape (n_vertices, dim)
@@ -277,8 +305,10 @@ def spectral_layout(
 
     piu_mosso: Raises RuntimeError if the eigensolver fails (umap-learn warns and starts at random instead).
     """
-    validate_spectral_solver(spectral_solver, use_gpu)
+    validate_spectral_solver(spectral_solver, use_gpu, n_lanczos_vectors, dim)
     if use_gpu:
+        if n_lanczos_vectors != "auto":
+            warnings.warn("GPU layouts ignore n_lanczos_vectors. Use use_gpu=False for CPU Lanczos.")
         check_cupy()
     return _spectral_layout(
         data=data,
@@ -292,6 +322,7 @@ def spectral_layout(
         maxiter=maxiter,
         use_gpu=use_gpu,
         spectral_solver=spectral_solver,
+        n_lanczos_vectors=n_lanczos_vectors,
     )
 
 
@@ -308,6 +339,7 @@ def _spectral_layout(
     maxiter=0,
     use_gpu=False,
     spectral_solver="auto",
+    n_lanczos_vectors="auto",
 ):
     """General implementation of the spectral embedding of the graph, derived as
     a subset of the eigenvectors of the normalized Laplacian of the graph. The numerical
@@ -385,6 +417,7 @@ def _spectral_layout(
             metric_kwds=metric_kwds,
             use_gpu=use_gpu,
             spectral_solver=spectral_solver,
+            n_lanczos_vectors=n_lanczos_vectors,
         )
 
     sqrt_deg = np.sqrt(np.asarray(graph.sum(axis=0)).squeeze())
@@ -408,7 +441,6 @@ def _spectral_layout(
             L = np.asarray(L)
 
     k = dim + 1
-    num_lanczos_vectors = max(2 * k + 1, int(np.sqrt(graph.shape[0])))
     gen = (
         random_state
         if isinstance(random_state, (np.random.Generator, np.random.RandomState))
@@ -460,16 +492,20 @@ def _spectral_layout(
             if residuals.max() > 1.1 * tol:
                 raise UserWarning(f"lobpcg on the GPU stopped with residuals {residuals} above tol {tol}")
         elif method == "eigsh":
+            # GPU fallback keeps umap-learn's original CPU start.
+            width = _lanczos_width(n_samples, k, "sqrt" if use_gpu else n_lanczos_vectors)
             eigenvalues, eigenvectors = scipy.sparse.linalg.eigsh(
                 L,
                 k,
                 which="SM",
-                ncv=num_lanczos_vectors,
+                ncv=width,
                 tol=tol or 1e-4,
                 v0=np.ones(L.shape[0]),
                 maxiter=maxiter or graph.shape[0] * 5,
             )
         elif method == "lobpcg":
+            if not use_gpu and n_lanczos_vectors != "auto":
+                warnings.warn("This component uses LOBPCG and ignores n_lanczos_vectors.")
             with warnings.catch_warnings():
                 warnings.filterwarnings(
                     category=UserWarning,
@@ -497,8 +533,14 @@ def _spectral_layout(
         ) from error
 
 
-def validate_spectral_solver(spectral_solver, use_gpu):
+def validate_spectral_solver(spectral_solver, use_gpu, n_lanczos_vectors, dim):
     """Check the solver before loading CUDA or building the graph Laplacian."""
+    if isinstance(n_lanczos_vectors, str):
+        valid = n_lanczos_vectors in ("auto", "sqrt")
+    else:
+        valid = isinstance(n_lanczos_vectors, (int, np.integer)) and n_lanczos_vectors > dim + 1
+    if not valid:
+        raise ValueError('n_lanczos_vectors must be "auto", "sqrt" or an integer greater than n_components + 1')
     if spectral_solver not in ("auto", "lobpcg", "lanczos"):
         raise ValueError("spectral_solver must be 'auto', 'lobpcg' or 'lanczos'")
     if spectral_solver != "auto" and not use_gpu:
