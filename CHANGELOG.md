@@ -5,6 +5,8 @@ and versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-21
+
 ### Added
 
 - GPU UMAP accepts `spectral_solver="auto"`, `"lanczos"`, or `"lobpcg"`. Automatic selection can change
@@ -20,6 +22,11 @@ and versions follow [Semantic Versioning](https://semver.org/).
 
 - GPU UMAP replays each epoch with a CUDA Graph. For 1,024 through 8,192 cells it updates positions
   eight times per epoch instead of sixteen, so seeded layouts in this range can differ from earlier releases.
+
+### Known issues
+
+- With Scanpy 1.13 and pandas 3, highly variable gene rankings can differ for ties across batches,
+  and Scanpy records additional UMAP parameters ([#7](https://github.com/NingWang1729/piu_mosso/issues/7)).
 
 ## [0.2.0] - 2026-11-27
 
@@ -79,6 +86,7 @@ First release.
 
   With scanpy 1.11 and pandas 2, all tests pass. To be resolved in a later release.
 
-[Unreleased]: https://github.com/NingWang1729/piu_mosso/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/NingWang1729/piu_mosso/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/NingWang1729/piu_mosso/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/NingWang1729/piu_mosso/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/NingWang1729/piu_mosso/releases/tag/v0.1.0
